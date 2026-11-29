@@ -37,14 +37,34 @@ class BrokerAgent(BaseAgent):
         """Set the list of agents participating in the conversation."""
         self.agents = agents
     
-    def introduce_topic(self, topic: str) -> str:
-        """Introduce a new topic to the conversation."""
+    def introduce_topic(self, topic: str, prior: dict = None) -> str:
+        """Introduce a new topic to the conversation.
+
+        `prior` is a structured evaluation from an earlier run on the same
+        subject; its open threads seed this room so it starts where that one
+        stopped.
+        """
         self.logger.info(f"Introducing topic: {topic}")
         introduction = f"""Topic of the chatroom: {topic}
 
         The following users are participating in the conversation:
         {", ".join([agent.name for agent in self.agents])}"""
+        if prior:
+            introduction += "\n\n" + _prior_brief(prior)
 
         self.logger.debug(f"Topic introduction added to history: {introduction}")
         return introduction
     
+
+
+def _prior_brief(prior: dict) -> str:
+    """Render where an earlier room left off, for a follow-up room's intro."""
+    lines = ["An earlier room on this subject left off here. Start from it; don't re-argue what it settled."]
+    if prior.get("result"):
+        lines.append(f"Its conclusion: {prior['result']}")
+    for title, field in (("Still contested", "cruxes"), ("Unresolved", "unresolved"),
+                         ("Never raised", "gaps")):
+        items = prior.get(field) or []
+        if items:
+            lines.append(f"{title}: " + "; ".join(str(i) for i in items))
+    return "\n".join(lines)

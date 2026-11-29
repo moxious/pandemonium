@@ -7,10 +7,12 @@ and provides a simple interface for running conversations.
 
 from typing import List, Iterator, Dict, Any, Optional
 from .agents import BrokerAgent, MetaAgent
+from .agents.meta_agent import fill_diverse
 from .config import TokenTracker
 from .graph import build_conversation_graph, ConversationState
 from .turn_strategies import TurnStrategy, get_strategy
 import logging
+import random
 
 logger = logging.getLogger(__name__)
 
@@ -31,6 +33,8 @@ class Conversation:
         transcript_logger=None,
         broker_config: dict = None,
         broker_mode: str = "silent",
+        seed: Optional[int] = None,
+        prior: Optional[dict] = None,
     ):
         """Initialize a conversation.
 
@@ -44,7 +48,13 @@ class Conversation:
             strategy_kwargs: Extra kwargs for the turn strategy constructor.
             transcript_logger: Optional TranscriptLogger instance.
             broker_config: Optional dict with provider/model for the broker agent.
+            seed: Optional seed so casting, turn order, and broker rolls repeat.
+            prior: Optional structured evaluation from an earlier run; its open
+                   threads seed this run's introduction.
         """
+        if seed is not None:
+            random.seed(seed)
+        self.prior = prior
         self.topic = topic
         self.evaluation_criteria = evaluation_criteria or "pick most interesting or important issues"
 
@@ -57,29 +67,23 @@ class Conversation:
                 broker_kwargs["model"] = broker_config["model"]
         self.broker = BrokerAgent(topic, self.evaluation_criteria, **broker_kwargs)
 
-        # Build agents
-        if agent_specs:
-            self.agents = []
-            for spec in agent_specs:
-                if isinstance(spec, dict):
-                    temperament = spec.get("temperament")
-                    expertise = spec.get("expertise")
-                    trait = spec.get("trait", "generalist")
-                    model = spec.get("model")
-                    provider = spec.get("provider")
-                else:
-                    temperament, expertise, trait = spec[0], spec[1], spec[2]
-                    model = None
-                    provider = None
-                logger.info(f"Creating agent temperament={temperament}, expertise={expertise}, trait={trait}, provider={provider}, model={model}")
-                agent = MetaAgent(temperament=temperament, expertise=expertise, trait=trait,
-                                  model=model, provider=provider,
-                                  taken_names=self._taken_names())
-                self.agents.append(agent)
-        else:
-            self.agents = []
-            for _ in range(5):
-                self.agents.append(MetaAgent(taken_names=self._taken_names()))
+        # Build agents. With no specs the room is 5 random agents. Every
+        # blank field is filled so it doesn't repeat a temperament, expertise,
+        # or trait the rest of the cast already brings.
+        specs = agent_specs or [{}] * 5
+        triples = [
+            (s.get("temperament"), s.get("expertise"), s.get("trait", "generalist" if agent_specs else None))
+            if isinstance(s, dict) else tuple(s)
+            for s in specs
+        ]
+        self.agents = []
+        for spec, (temperament, expertise, trait) in zip(specs, fill_diverse(triples)):
+            model = spec.get("model") if isinstance(spec, dict) else None
+            provider = spec.get("provider") if isinstance(spec, dict) else None
+            logger.info(f"Creating agent temperament={temperament}, expertise={expertise}, trait={trait}, provider={provider}, model={model}")
+            self.agents.append(MetaAgent(temperament=temperament, expertise=expertise, trait=trait,
+                                         model=model, provider=provider,
+                                         taken_names=self._taken_names()))
 
         # Broker needs agent list for introduction
         self.broker.set_agents(self.agents)
@@ -144,6 +148,11 @@ class Conversation:
             "max_messages": max_messages,
             "speaker_history": [],
             "consecutive_failures": 0,
+            "summarized_upto": 0,
+            "ledger": [],
+            "focus": "",
+            "evaluation": None,
+            "prior": self.prior,
         }
 
         # should_continue() is what ends the run; the recursion limit is only a
@@ -181,7 +190,8 @@ class Conversation:
                     # Classify by the node that produced the message, never by
                     # content: an agent may say anything.
                     if node_name == "evaluate":
-                        yield {"type": "complete", "speaker": "system", "content": content}
+                        yield {"type": "complete", "speaker": "system", "content": content,
+                               "evaluation": state_update.get("evaluation")}
                     elif node_name == "introduce_topic":
                         yield {"type": "message", "speaker": "Broker", "content": content}
                     elif node_name == "agent_respond":

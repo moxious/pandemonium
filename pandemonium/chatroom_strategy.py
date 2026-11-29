@@ -91,6 +91,7 @@ class ChatRoomStrategy(TurnStrategy):
         agent_metadata: Dict[str, Dict[str, str]],
         message_count: int,
         max_messages: int,
+        ledger: List = None,
     ) -> str:
         scores: Dict[str, float] = {}
 

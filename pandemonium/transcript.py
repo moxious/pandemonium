@@ -19,6 +19,8 @@ class TranscriptEntry:
     content: str
     persona_config: Optional[Dict[str, Any]] = None
     token_count: Optional[int] = None  # Ready for tiktoken integration
+    focus: Optional[str] = None  # one-line focus the turn strategy gave this speaker
+    evaluation: Optional[Dict[str, Any]] = None  # structured evaluator result
 
 
 class TranscriptLogger:
@@ -37,6 +39,8 @@ class TranscriptLogger:
         content: str,
         persona_config: Optional[Dict[str, Any]] = None,
         token_count: Optional[int] = None,
+        focus: Optional[str] = None,
+        evaluation: Optional[Dict[str, Any]] = None,
     ):
         """Log a transcript entry and write it to the JSONL file."""
         self._turn_counter += 1
@@ -49,6 +53,8 @@ class TranscriptLogger:
             content=content,
             persona_config=persona_config,
             token_count=token_count,
+            focus=focus,
+            evaluation=evaluation,
         )
         self._file.write(json.dumps(asdict(entry), ensure_ascii=False) + "\n")
         self._file.flush()

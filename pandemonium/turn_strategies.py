@@ -4,11 +4,14 @@ Pluggable turn-taking strategies for Pandemonium conversations.
 
 import random
 from abc import ABC, abstractmethod
-from typing import List, Dict
+from typing import List, Dict, Optional
 
 
 class TurnStrategy(ABC):
     """Abstract base class for conversation turn-taking strategies."""
+
+    # True if the graph should keep the territory ledger for this strategy.
+    uses_ledger = False
 
     @abstractmethod
     def plan_round(self, agent_names: List[str], broker_name: str, round_num: int) -> List[str]:
@@ -50,12 +53,19 @@ class TurnStrategy(ABC):
         agent_metadata: Dict[str, Dict[str, str]],
         message_count: int,
         max_messages: int,
+        ledger: List[dict] = None,
     ) -> str:
         """Select the next speaker based on conversation dynamics.
 
-        Only called when is_message_based is True.
+        Only called when is_message_based is True. `ledger` is the territory
+        ledger (see ledger.py), kept only when `uses_ledger` is True.
         """
         raise NotImplementedError("Message-based strategies must implement select_next_speaker()")
+
+    def focus_for(self, speaker: str, ledger: List[dict], agent_metadata: Dict[str, Dict[str, str]],
+                  message_count: int) -> Optional[str]:
+        """An optional one-line focus handed to the chosen speaker. Default: none."""
+        return None
 
 
 class RoundRobinStrategy(TurnStrategy):
@@ -116,14 +126,14 @@ STRATEGIES = {
 
 def strategy_names() -> List[str]:
     """Every valid strategy name, including the lazily imported chatroom."""
-    return list(STRATEGIES.keys()) + ["chatroom"]
+    return list(STRATEGIES.keys()) + ["chatroom", "coverage"]
 
 
 def get_strategy(name: str, **kwargs) -> TurnStrategy:
     """Get a turn strategy by name.
 
     Args:
-        name: Strategy name (round_robin, broker_mediated, stochastic, chatroom).
+        name: Strategy name (round_robin, broker_mediated, stochastic, chatroom, coverage).
         **kwargs: Strategy-specific configuration.
 
     Returns:
@@ -132,6 +142,9 @@ def get_strategy(name: str, **kwargs) -> TurnStrategy:
     if name == "chatroom":
         from pandemonium.chatroom_strategy import ChatRoomStrategy
         return ChatRoomStrategy(**kwargs)
+    if name == "coverage":
+        from pandemonium.coverage_strategy import CoverageStrategy
+        return CoverageStrategy(**kwargs)
     if name not in STRATEGIES:
         raise ValueError(f"Unknown strategy '{name}'. Available: {strategy_names()}")
     return STRATEGIES[name](**kwargs)

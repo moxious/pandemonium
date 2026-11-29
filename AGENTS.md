@@ -18,7 +18,10 @@ How the code implements the principles in VISION.md:
 - **Round-based context windowing.** Agent memory is a `list[BaseMessage]` managed by graph state. Before each turn, `agent_respond` builds a context window from the last `CONTEXT_ROUNDS` rounds (default 3), always pinning the topic introduction at the top. For long conversations (≥`SUMMARY_AFTER_ROUNDS` rounds), a broker-generated summary of earlier discussion is prepended. Windowing is done in `graph.py`; `base_agent._create_messages()` trusts whatever it receives.
 - **Append-only state.** `ConversationState.messages` uses `Annotated[list, operator.add]` so graph nodes return new messages to append, never replace the list.
 - **Agents in config.** Agent objects (with LLM clients) go in `RunnableConfig["configurable"]`, not in `ConversationState`.
-- **Turn strategies.** Speaker selection is implemented by `TurnStrategy` subclasses in `turn_strategies.py` and `chatroom_strategy.py`.
+- **Turn strategies.** Speaker selection is implemented by `TurnStrategy` subclasses in `turn_strategies.py`, `chatroom_strategy.py`, and `coverage_strategy.py`. A strategy may also hand the chosen speaker a one-line focus (`focus_for`); the graph passes it to that speaker only and records it in the transcript, never in `messages`.
+- **Territory ledger.** When a strategy sets `uses_ledger`, each agent turn is followed by one small keeper call (broker's LLM, see `ledger.py`) that records which points the message raised, challenged, or supported. The ledger is append-only, serializable state, and the keeper sees only the newest message plus at most `MAX_POINTS_SHOWN` points.
+- **Bounded summary and evaluation.** The summarizer folds only messages since its last recap into that recap. The evaluator reads the run in `EVAL_CHUNK_MESSAGES`-sized parts and returns structured JSON (`highlights`, `claims`, `cruxes`, `unresolved`, `gaps`, `result`); the prose in the complete event is rendered from it.
+- **Casting for spread.** Blank persona fields (including a fully random cast) are filled by `fill_diverse` so no two cast members share a temperament, expertise, or trait while unused values remain.
 
 ## File Map
 
@@ -27,6 +30,8 @@ How the code implements the principles in VISION.md:
 | `graph.py` | LangGraph StateGraph — the orchestration heart |
 | `conversation.py` | Factory: builds agents, strategy, graph; exposes `run()` iterator |
 | `turn_strategies.py` | `TurnStrategy` ABC + RoundRobin, BrokerMediated, Stochastic |
+| `coverage_strategy.py` | Coverage strategy: steers speakers at unchallenged points and stalled rooms |
+| `ledger.py` | Territory ledger: bounded record of points raised and argued |
 | `transcript.py` | JSONL transcript logger |
 | `agents/base_agent.py` | Abstract base with LLM, memory, and message construction |
 | `agents/broker.py` | Facilitator persona agent |
@@ -35,6 +40,7 @@ How the code implements the principles in VISION.md:
 | `config.py` | Env-based config (API key, model, temperature, context rounds) |
 | `personas.json` | Persona definitions |
 | `main.py` | CLI entry point |
+| `benchmarks/coverage_bench.py` | Coverage benchmark: map topics, run rooms, judge coverage, report |
 
 ## CLI for Agent Consumption
 
@@ -53,7 +59,7 @@ Returns a single JSON object:
   "temperaments": ["cynic", "dreamer", "optimist", ...],
   "expertise": ["engineer", "security", "airesearcher", ...],
   "traits": ["generalist", "focused", "chaos", ...],
-  "strategies": ["round_robin", "broker_mediated", "stochastic", "chatroom"]
+  "strategies": ["round_robin", "broker_mediated", "stochastic", "chatroom", "coverage"]
 }
 ```
 
@@ -76,9 +82,10 @@ Stdout emits one JSON object per line. Three event types:
 {"type": "message", "speaker": "cynical_engineer3", "content": "cynical_engineer3: ...", "timestamp": "2026-04-20T12:00:00+00:00"}
 ```
 
-**Complete event** (final evaluation and wrap-up):
+**Complete event** (final evaluation and wrap-up). `evaluation` is the structured result, present when the evaluator returned valid JSON; `content` is rendered from it:
 ```json
-{"type": "complete", "speaker": "system", "content": "--- Conversation Complete ---\n...", "timestamp": "2026-04-20T12:01:00+00:00"}
+{"type": "complete", "speaker": "system", "content": "--- Conversation Complete ---\n...", "timestamp": "2026-04-20T12:01:00+00:00",
+ "evaluation": {"highlights": [], "claims": [{"claim": "...", "by": "...", "challenged_by": []}], "cruxes": [], "unresolved": [], "gaps": [], "result": "..."}}
 ```
 
 **Token summary** (emitted last, only if tokens were tracked):
@@ -114,12 +121,14 @@ Stdout emits one JSON object per line. Three event types:
 | `--messages, -m` | int | 0 | Max messages for message-based strategies (overrides `--rounds`) |
 | `--criteria, -c` | string | `"pick most interesting or important issues"` | Evaluation criteria for the final synthesis |
 | `--agents` | string[] | 5 random | Agent specs as `"temperament,expertise,trait"` strings |
-| `--strategy, -s` | choice | `broker_mediated` | `round_robin`, `broker_mediated`, `stochastic`, `chatroom` |
+| `--strategy, -s` | choice | `broker_mediated` | `round_robin`, `broker_mediated`, `stochastic`, `chatroom`, `coverage` |
 | `--config` | path | — | JSON config file with agent/model specs (mutually exclusive with `--agents`) |
 | `--transcript, -o` | path | — | Path for detailed JSONL transcript output |
 | `--json` | flag | off | Structured JSONL output to stdout |
 | `--list-personas` | flag | — | List valid temperaments, expertise, traits, strategies |
 | `--broker-mode` | choice | `silent` | `silent` (intro + summaries) or `active` (speaks during rounds) |
+| `--seed` | int | — | Seed casting, turn order, and broker rolls so a run repeats (up to model nondeterminism) |
+| `--follow-up` | path | — | Seed the intro from an earlier run's evaluation (a JSON evaluation, or that run's JSONL stdout or transcript) |
 | `--log-level` | choice | `INFO` | `DEBUG`, `INFO`, `WARNING`, `ERROR` |
 
 ### Typical agent workflow
@@ -141,8 +150,10 @@ Stdout emits one JSON object per line. Three event types:
 Run the end-to-end tests after any major modification to verify the conversation pipeline still works:
 
 ```
-.venv/bin/python -m unittest tests.test_e2e tests.test_fixes -v
+.venv/bin/python -m unittest tests.test_e2e tests.test_fixes tests.test_coverage tests.test_bench -v
 ```
+
+`tests/test_coverage.py` covers the ledger, coverage strategy, diverse casting, seeding, bounded summary/evaluator input, and follow-up seeding; `tests/test_bench.py` covers the benchmark's metric math.
 
 `tests/test_fixes.py` holds regression tests for specific orchestration bugs (event contract, name collisions, run-length limits, failed turns).
 

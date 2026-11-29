@@ -67,6 +67,40 @@ def validate_spec(temperament: str = None, expertise: str = None, trait: str = "
         raise ValueError(f"Trait '{trait}' not found. Available: {list(personas['traits'].keys())}")
 
 
+def fill_diverse(specs, personas_file: str = "personas.json"):
+    """Fill blank fields so the cast spreads across every persona axis.
+
+    `specs` is a list of (temperament, expertise, trait) tuples where any field
+    may be None or empty. Each blank is filled with a value no other cast member
+    uses on that axis, while unused values remain; explicit values are kept.
+    Traits with identical descriptions (e.g. aliases) count as one value.
+    """
+    personas = _load_personas(personas_file)
+    by_description = {}
+    for key, description in personas["traits"].items():
+        by_description.setdefault(description, key)
+    axes = [
+        list(personas["temperaments"].keys()),
+        list(personas["expertise"].keys()),
+        list(by_description.values()),
+    ]
+    trait_alias = {key: by_description[description] for key, description in personas["traits"].items()}
+
+    filled = [list(spec) + [None] * (3 - len(spec)) for spec in specs]
+    for axis, values in enumerate(axes):
+        canon = (lambda v: trait_alias.get(v, v)) if axis == 2 else (lambda v: v)
+        used = {canon(spec[axis]) for spec in filled if spec[axis]}
+        pool = [v for v in values if v not in used]
+        random.shuffle(pool)
+        for spec in filled:
+            if not spec[axis]:
+                if not pool:
+                    pool = list(values)
+                    random.shuffle(pool)
+                spec[axis] = pool.pop()
+    return [tuple(spec) for spec in filled]
+
+
 def _unique_name(base_name: str, taken: set) -> str:
     """Return base_name plus a numeric suffix that is not in `taken`.
 

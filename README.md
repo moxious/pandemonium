@@ -6,7 +6,7 @@ A conversational agent framework built with LangChain and LangGraph that feature
 
 - **Multiple AI Personas**: Agents assembled from temperament x expertise x trait combinations
 - **LangGraph Orchestration**: Conversation flow driven by a LangGraph StateGraph
-- **Pluggable Turn Strategies**: Round-robin, broker-mediated, or stochastic speaker selection
+- **Pluggable Turn Strategies**: Round-robin, broker-mediated, stochastic, chatroom, or coverage-steered speaker selection
 - **Broker Agent**: Facilitates discussion, summarizes, and focuses conversation
 - **Evaluator Agent**: Independent post-conversation synthesis against user-defined criteria
 - **JSONL Transcript Logger**: Structured conversation logs with speaker metadata
@@ -101,7 +101,7 @@ python main.py -t "Space exploration" --rounds 4 --strategy stochastic --agents 
 | `--messages, -m` | Max messages for message-based strategies like `chatroom` (overrides `--rounds`) |
 | `--criteria, -c` | Evaluation criteria for the final synthesis |
 | `--agents` | Agent specs as `temperament,expertise,trait` strings |
-| `--strategy, -s` | Turn strategy: `round_robin`, `broker_mediated`, `stochastic`, `chatroom` (default: `broker_mediated`) |
+| `--strategy, -s` | Turn strategy: `round_robin`, `broker_mediated`, `stochastic`, `chatroom`, `coverage` (default: `broker_mediated`) |
 | `--config` | Path to JSON config file with agent/model specifications (mutually exclusive with `--agents`) |
 | `--transcript, -o` | Path for JSONL transcript output |
 | `--json` | Output structured JSONL to stdout (one JSON object per line) |
@@ -154,6 +154,8 @@ Event types emitted to stdout:
 | `round_robin` | Fixed order, every agent speaks once per round. Broker never interjects. |
 | `broker_mediated` | All agents speak once per round. Broker interjects every 3 agent turns to summarize/redirect. |
 | `stochastic` | Shuffled order per round. Broker has ~30% chance of interjecting between turns. |
+| `chatroom` | Message-based. Next speaker chosen by urgency: temperament impulse, silence, mentions. |
+| `coverage` | Message-based. Keeps a ledger of points raised; sends the next turn to whoever is best placed to attack an unchallenged point, or to open new ground when the room stalls. Each speaker gets at most a one-line focus. Use `--messages` for length (3 rounds x 5 agents = 15). |
 
 ## How It Works
 
@@ -163,6 +165,10 @@ Event types emitted to stdout:
 4. **Agent Response**: The selected agent generates a response using its persona and recent context
 5. **Round Check**: After each response, the graph checks if the round is complete
 6. **Repeat**: Steps 3-5 loop until all rounds are complete
+
+## Measuring coverage
+
+`benchmarks/coverage_bench.py` measures how much of a topic's conceptual space a room actually argues. It builds a fixed map of each topic with a model outside the room, runs seeded rooms, has an independent judge label every turn against the map, and reports coverage, redundancy, words per turn, and voice similarity. Run `python benchmarks/coverage_bench.py --help` for the workflow. Keep topics and results under `output/`, which is gitignored.
 7. **Evaluation**: A fresh EvaluatorAgent synthesizes the conversation against the evaluation criteria
 
 ## Architecture

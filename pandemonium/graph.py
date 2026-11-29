@@ -13,6 +13,7 @@ from langgraph.graph import StateGraph, END
 from langchain_core.messages import BaseMessage, HumanMessage, AIMessage, SystemMessage
 from langchain_core.runnables import RunnableConfig
 from pandemonium.config import Config
+from pandemonium import ledger as territory
 
 logger = logging.getLogger(__name__)
 
@@ -34,6 +35,15 @@ class ConversationState(TypedDict):
     max_messages: int  # conversation length limit (0 = round-based mode)
     speaker_history: Annotated[List[str], operator.add]  # append-only speaker sequence
     consecutive_failures: int  # turns in a row whose LLM call failed
+    summarized_upto: int  # message index the running summary already covers
+    ledger: Annotated[List[dict], operator.add]  # append-only territory events (see ledger.py)
+    focus: str  # one-line focus the turn strategy handed the current speaker
+    evaluation: dict  # structured evaluator result
+    prior: dict  # structured evaluation of an earlier run that seeds this one
+
+
+# The summarizer never reads more than this many new messages in one call.
+MAX_SUMMARY_MESSAGES = 60
 
 
 # Abort the run once this many turns in a row fail; a single failure is skipped.
@@ -60,7 +70,7 @@ def introduce_topic(state: ConversationState, config: RunnableConfig) -> dict:
     transcript_logger = configurable.get("transcript_logger")
 
     agent_names = list(agents.keys())
-    introduction = broker.introduce_topic(state["topic"])
+    introduction = broker.introduce_topic(state["topic"], prior=state.get("prior"))
 
     # Plan first round
     planned_order = turn_strategy.plan_round(agent_names, broker.name, 0)
@@ -84,6 +94,7 @@ def introduce_topic(state: ConversationState, config: RunnableConfig) -> dict:
         "message_count": 0,
         "speaker_history": [],
         "consecutive_failures": 0,
+        "summarized_upto": 0,
     }
 
 
@@ -114,8 +125,13 @@ def select_speaker(state: ConversationState, config: RunnableConfig) -> dict:
             agent_metadata=agent_metadata,
             message_count=state.get("message_count", 0),
             max_messages=state.get("max_messages", 30),
+            ledger=state.get("ledger", []),
         )
+        focus = turn_strategy.focus_for(
+            speaker, state.get("ledger", []), agent_metadata, state.get("message_count", 0)
+        ) or ""
     else:
+        focus = ""
         speakers_this_round = state["speakers_this_round"]
         planned_order = state["planned_round_order"]
 
@@ -130,6 +146,7 @@ def select_speaker(state: ConversationState, config: RunnableConfig) -> dict:
     return {
         "messages": [],
         "current_speaker": speaker,
+        "focus": focus,
     }
 
 
@@ -185,6 +202,9 @@ def agent_respond(state: ConversationState, config: RunnableConfig) -> dict:
     if summary:
         context_messages.append(HumanMessage(content=f"[Summary of earlier discussion: {summary}]"))
     context_messages.extend(all_messages[start_idx:])
+    focus = state.get("focus", "")
+    if focus:
+        context_messages.append(HumanMessage(content=f"[{broker.name} to @{speaker_name}: {focus}]"))
 
     # Generate response
     msg_num = state.get("message_count", 0) if turn_strategy.is_message_based else state["round_count"]
@@ -228,6 +248,14 @@ def agent_respond(state: ConversationState, config: RunnableConfig) -> dict:
             content=response,
             persona_config=_persona_config(agent),
             token_count=result["input_tokens"] + result["output_tokens"],
+            focus=focus or None,
+        )
+
+    ledger_events = []
+    if turn_strategy.uses_ledger:
+        ledger_events = territory.update(
+            broker.llm, state.get("ledger", []), speaker_name, response,
+            turn=state.get("message_count", 0), token_tracker=token_tracker,
         )
 
     return {
@@ -237,6 +265,7 @@ def agent_respond(state: ConversationState, config: RunnableConfig) -> dict:
         "message_count": state.get("message_count", 0) + 1,
         "speaker_history": [speaker_name],
         "consecutive_failures": 0,
+        "ledger": ledger_events,
     }
 
 
@@ -251,11 +280,10 @@ def check_round(state: ConversationState, config: RunnableConfig) -> dict:
 
     if turn_strategy.is_message_based:
         # Message-based: no round management. Only generate summary periodically.
-        summary = state.get("summary", "")
         message_count = state.get("message_count", 0)
         if message_count > 0 and message_count % Config.SUMMARY_AFTER_MESSAGES == 0:
-            summary = _generate_summary(state, broker, token_tracker)
-        return {"messages": [], "summary": summary}
+            return {"messages": [], **_generate_summary(state, broker, token_tracker)}
+        return {"messages": []}
 
     # Round-based path (unchanged)
     speakers_this_round = state["speakers_this_round"]
@@ -274,30 +302,38 @@ def check_round(state: ConversationState, config: RunnableConfig) -> dict:
         # Record where the new round starts in the message list
         new_boundaries = state["round_boundaries"] + [len(state["messages"])]
 
-        # Generate a running summary once the conversation is long enough
-        summary = state.get("summary", "")
-        if new_round >= Config.SUMMARY_AFTER_ROUNDS:
-            summary = _generate_summary(state, broker, token_tracker)
-
-        return {
+        update = {
             "messages": [],
             "round_count": new_round,
             "speakers_this_round": [],
             "planned_round_order": new_planned,
             "round_boundaries": new_boundaries,
-            "summary": summary,
         }
+        # Generate a running summary once the conversation is long enough
+        if new_round >= Config.SUMMARY_AFTER_ROUNDS:
+            update.update(_generate_summary(state, broker, token_tracker))
+        return update
 
     # Round not complete yet, continue
     return {"messages": []}
 
 
-def _generate_summary(state: ConversationState, broker, token_tracker=None) -> str:
-    """Use the broker's LLM to generate a brief recap of the conversation so far."""
+def _generate_summary(state: ConversationState, broker, token_tracker=None) -> dict:
+    """Fold the messages since the last summary into the running summary.
+
+    Each call reads only the previous summary plus the new messages (capped at
+    MAX_SUMMARY_MESSAGES), so its input stays bounded however long the run is.
+    Returns a state update with `summary` and `summarized_upto`.
+    """
     all_messages = state["messages"]
-    history = "\n".join(msg.content for msg in all_messages)
+    previous = state.get("summary", "")
+    start = state.get("summarized_upto", 0)
+    new_messages = all_messages[start:][-MAX_SUMMARY_MESSAGES:]
+    history = "\n".join(msg.content for msg in new_messages)
+    if previous:
+        history = f"Recap so far: {previous}\n\nNew messages:\n{history}"
     prompt = [
-        SystemMessage(content="You are a neutral summarizer. Produce a concise 2-3 sentence recap of the key points and positions in this discussion so far. Do not add opinions."),
+        SystemMessage(content="You are a neutral summarizer. Produce a concise 2-3 sentence recap of the key points and positions in this discussion so far, folding the new messages into any recap you are given. Do not add opinions."),
         HumanMessage(content=history),
     ]
     try:
@@ -306,10 +342,10 @@ def _generate_summary(state: ConversationState, broker, token_tracker=None) -> s
             usage = getattr(response, 'usage_metadata', None) or {}
             token_tracker.track(usage.get("input_tokens", 0), usage.get("output_tokens", 0))
         logger.debug(f"Generated conversation summary: {response.content[:100]}...")
-        return response.content
+        return {"summary": response.content, "summarized_upto": len(all_messages)}
     except Exception as e:
         logger.warning(f"Failed to generate summary: {e}")
-        return state.get("summary", "")
+        return {}
 
 
 def should_continue(state: ConversationState) -> str:
@@ -346,23 +382,17 @@ You have access to the entire conversation history.
 First, you will read your evaluation criteria, these frame how you understand the
 conversation.  Your evaluation criteria are: {evaluation_criteria}
 
-Next, you will read through the entire chatroom discussion.
+Next, you will read through the entire chatroom discussion. Long discussions arrive in
+parts; carry your notes forward from part to part.
 
-Next, you will synthesize the best outcome of the conversation, based on the evaluation criteria.
-
-Finally, you will provide a brief summary of the best parts of the conversation, and end with a
-statement that says:
-
-Result: (your synthesis of the best outcome in no more than 3 sentences)
+Then you will record the best parts of the conversation, the claims made and who challenged
+them, the cruxes, what was left unresolved, and what the criteria call for that the room
+never raised. Finally, you will synthesize the best outcome, based on the evaluation criteria.
 """
 
     evaluator = EvaluatorAgent(evaluation_prompt, temperature=0.5)
 
-    # Format all messages for evaluation
-    history_parts = [msg.content for msg in state["messages"]]
-    conversation_history = "\n".join(history_parts)
-
-    result = evaluator.evaluate_conversation(conversation_history)
+    result = evaluator.evaluate([msg.content for msg in state["messages"]])
     evaluator_summary = result["content"]
 
     # Track token usage
@@ -391,10 +421,12 @@ Final evaluation by independent assessor:
             speaker_type="evaluator",
             content=evaluator_summary,
             token_count=result["input_tokens"] + result["output_tokens"],
+            evaluation=result["evaluation"],
         )
 
     return {
         "messages": [HumanMessage(content=conclusion)],
+        "evaluation": result["evaluation"],
     }
 
 
