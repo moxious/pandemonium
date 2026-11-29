@@ -177,6 +177,18 @@ Examples:
     )
 
     parser.add_argument(
+        "--seed",
+        type=int,
+        help="Seed casting, turn order, and broker rolls so a run repeats (up to model nondeterminism)"
+    )
+
+    parser.add_argument(
+        "--follow-up",
+        metavar="PATH",
+        help="Seed this room from an earlier run's evaluation: a JSON evaluation, or JSONL stdout/transcript from that run"
+    )
+
+    parser.add_argument(
         "--log-level",
         choices=["DEBUG", "INFO", "WARNING", "ERROR"],
         default="INFO",
@@ -271,6 +283,8 @@ Examples:
         elif args.agents:
             agent_specs = _parse_agent_specs(args.agents)
 
+        prior = _load_prior(args.follow_up) if args.follow_up else None
+
         # Set up transcript logger if requested
         transcript_logger = None
         if args.transcript:
@@ -286,6 +300,8 @@ Examples:
             transcript_logger=transcript_logger,
             broker_config=broker_config,
             broker_mode=args.broker_mode,
+            seed=args.seed,
+            prior=prior,
         )
         conversation.set_max_rounds(args.rounds)
 
@@ -298,11 +314,15 @@ Examples:
 
         for event in conversation.run():
             if args.json:
+                extra = {}
+                if event.get("evaluation") is not None:
+                    extra["evaluation"] = event["evaluation"]
                 _json_event(
                     event["type"],
                     speaker=event.get("speaker", ""),
                     content=event["content"],
                     timestamp=datetime.now(timezone.utc).isoformat(),
+                    **extra,
                 )
             else:
                 if event["type"] == "message":
@@ -439,6 +459,36 @@ def _load_config_file(config_path):
     broker_config = config_data.get("broker", None)
 
     return agent_specs, broker_config
+
+
+def _load_prior(path):
+    """Read a structured evaluation from an earlier run.
+
+    Accepts a JSON file holding the evaluation itself, or a JSONL file (the
+    --json stdout of a run, or its --transcript) whose last line carrying an
+    "evaluation" object is used.
+    """
+    if not os.path.isfile(path):
+        raise ValueError(f"Follow-up file not found: {path}")
+    with open(path, "r", encoding="utf-8") as f:
+        text = f.read()
+    try:
+        data = json.loads(text)
+        if isinstance(data, dict):
+            return data.get("evaluation") or data
+    except json.JSONDecodeError:
+        pass
+    found = None
+    for line in text.splitlines():
+        try:
+            record = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(record, dict) and isinstance(record.get("evaluation"), dict):
+            found = record["evaluation"]
+    if found is None:
+        raise ValueError(f"No structured evaluation found in {path}")
+    return found
 
 
 def _parse_agent_specs(agent_args):

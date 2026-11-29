@@ -1,12 +1,11 @@
 # TODO
 
-## Context window limits in long debates
+## Unbounded in-memory history
 
-Per-agent context is bounded by the sliding window (CONTEXT_ROUNDS / CONTEXT_MESSAGES), but two paths feed the full unwindowed message history to an LLM and will blow context limits in long debates:
+The summarizer and evaluator no longer read unbounded history: the summarizer
+folds only the messages since its last recap into that recap (capped at
+`MAX_SUMMARY_MESSAGES`), and the evaluator reads the run in
+`EVAL_CHUNK_MESSAGES`-sized parts, carrying structured notes forward.
 
-1. **Summarizer** (`graph.py:_generate_summary`) — joins all messages into a single string and sends to the broker's LLM. First thing to break.
-2. **Evaluator** (`graph.py:evaluate`) — dumps the full conversation history into the evaluator's context at the end.
-
-The orchestrator's `state["messages"]` list also grows without bound in memory (append-only), which is a secondary concern.
-
-Fix: window or chunk the input to both the summarizer and evaluator, or use incremental summarization (summarize-the-summary) instead of re-reading everything.
+The orchestrator's `state["messages"]` list still grows without bound in
+memory (append-only). That is a memory concern, not a context-window one.
